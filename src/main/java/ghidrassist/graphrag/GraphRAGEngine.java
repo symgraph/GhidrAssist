@@ -129,14 +129,21 @@ public class GraphRAGEngine {
     }
 
     /**
-     * Get similar functions based on graph structure.
-     * NO LLM call - uses graph traversal and FTS matching.
+     * Get similar functions by stored embedding, with structural fallback.
+     * NO LLM call - uses local cosine similarity or graph traversal and FTS matching.
      *
      * @param address Function address
      * @param limit Maximum results to return
      * @return List of similar functions with similarity scores
      */
     public List<SimilarFunction> getSimilarFunctions(long address, int limit) {
+        if (limit <= 0) return List.of();
+        Optional<List<SimilarFunction>> vectorResults = graph.findEmbeddingSimilarFunctions(address, limit);
+        if (vectorResults.isPresent()) return vectorResults.get();
+        return getStructuralSimilarFunctions(address, limit);
+    }
+
+    private List<SimilarFunction> getStructuralSimilarFunctions(long address, int limit) {
         List<SimilarFunction> results = new ArrayList<>();
         KnowledgeNode sourceNode = graph.getNodeByAddress(address);
 
