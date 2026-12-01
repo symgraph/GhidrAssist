@@ -378,7 +378,7 @@ public class SemanticExtractor {
             );
 
             String response = callLLM(prompt);
-            if (response != null && !response.isEmpty()) {
+            if (response != null && !response.isBlank()) {
                 Msg.info(this, "Got response for " + node.getName() + ", length=" + response.length());
                 node.setLlmSummary(response);
                 node.setConfidence(0.85f);
@@ -399,7 +399,8 @@ public class SemanticExtractor {
                 int count = summarized.incrementAndGet();
                 Msg.info(this, "Successfully summarized " + node.getName() + " (total: " + count + ")");
             } else {
-                Msg.warn(this, "Empty response for " + node.getName());
+                Msg.warn(this, "Failed to summarize function " + node.getName() + ": No usable response");
+                errors.incrementAndGet();
             }
         } catch (Exception e) {
             Msg.error(this, "Failed to summarize function " + node.getName() + ": " + e.getMessage(), e);
