@@ -320,7 +320,7 @@ public class SemanticQueryTools {
                 "Use this to record relationships you discover during code review that aren't captured " +
                 "by the structural call graph. Allowed edge types — Semantic: SIMILAR_PURPOSE, RELATED_TO, " +
                 "DEPENDS_ON, IMPLEMENTS; Security: VULNERABLE_VIA, TAINT_FLOWS_TO, CALLS_VULNERABLE, " +
-                "NETWORK_SEND, NETWORK_RECV; Community: BELONGS_TO_COMMUNITY, SIBLING. " +
+                "NETWORK_SEND, NETWORK_RECV; Community: SIBLING. " +
                 "Structural types (CONTAINS, CALLS, FLOWS_TO, REFERENCES, INHERITS) are NOT allowed. " +
                 "Edges are persisted to the knowledge graph. NO LLM call.",
                 createSchema(
@@ -332,7 +332,7 @@ public class SemanticQueryTools {
                                 "edge_type", Map.of("type", "string", "description",
                                         "Edge type: SIMILAR_PURPOSE, RELATED_TO, DEPENDS_ON, IMPLEMENTS, " +
                                         "VULNERABLE_VIA, TAINT_FLOWS_TO, CALLS_VULNERABLE, NETWORK_SEND, " +
-                                        "NETWORK_RECV, BELONGS_TO_COMMUNITY, SIBLING"),
+                                        "NETWORK_RECV, SIBLING"),
                                 "confidence", Map.of("type", "number", "description", "Confidence score 0.0-1.0 (default: 0.8)"),
                                 "reason", Map.of("type", "string", "description", "Brief explanation of the relationship")
                         ),

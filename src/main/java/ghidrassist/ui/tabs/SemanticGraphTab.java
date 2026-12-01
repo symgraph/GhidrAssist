@@ -510,7 +510,7 @@ public class SemanticGraphTab extends JPanel {
                 "Run Community Detection?\n" +
                 "This will:\n" +
                 "• Group related functions into communities using Label Propagation\n" +
-                "• Create BELONGS_TO_COMMUNITY edges\n" +
+                "• Store community membership records\n" +
                 "• Generate summaries for each detected community\n\n" +
                 "This requires an indexed binary.",
                 "Community Detection",

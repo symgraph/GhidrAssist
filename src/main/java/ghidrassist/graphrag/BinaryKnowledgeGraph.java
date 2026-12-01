@@ -45,7 +45,31 @@ public class BinaryKnowledgeGraph {
     private static final int BATCH_SIZE = 200;
     private final List<KnowledgeNode> pendingNodes = Collections.synchronizedList(new ArrayList<>());
     private final List<PendingEdge> pendingEdges = Collections.synchronizedList(new ArrayList<>());
-    private final Object batchLock = new Object();
+    private final Object batchLock;
+    private volatile GraphPersistenceException persistenceFailure;
+
+    public static final class GraphPersistenceException extends IllegalStateException {
+        public GraphPersistenceException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    public void checkPersistenceFailure() {
+        GraphPersistenceException failure = persistenceFailure;
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    // Called while holding batchLock; retain the first failure for this graph.
+    private GraphPersistenceException latchPersistenceFailure(RuntimeException cause) {
+        if (persistenceFailure == null) {
+            persistenceFailure = cause instanceof GraphPersistenceException
+                    ? (GraphPersistenceException) cause
+                    : new GraphPersistenceException("Graph persistence failed; reopen graph before retrying", cause);
+        }
+        return persistenceFailure;
+    }
 
     // Node caches for performance - populated on demand
     private final Map<String, KnowledgeNode> nodeCache = new ConcurrentHashMap<>();
@@ -92,6 +116,7 @@ public class BinaryKnowledgeGraph {
      */
     public BinaryKnowledgeGraph(Connection connection, String binaryId, AnalysisDB analysisDB) {
         this.connection = connection;
+        this.batchLock = connection;
         this.binaryId = binaryId;
         this.analysisDB = analysisDB;
         this.memoryGraph = new DefaultDirectedGraph<>(LabeledEdge.class);
@@ -151,6 +176,12 @@ public class BinaryKnowledgeGraph {
      * Checks pending nodes first (for parallel extraction), then database.
      */
     public KnowledgeNode getNodeByAddress(long address) {
+        synchronized (batchLock) {
+            return getNodeByAddressLocked(address);
+        }
+    }
+
+    private KnowledgeNode getNodeByAddressLocked(long address) {
         // FIRST check pending nodes (not yet committed to database)
         // This prevents duplicate node creation during parallel extraction
         KnowledgeNode pending = getPendingNodeByAddress(address);
@@ -363,7 +394,15 @@ public class BinaryKnowledgeGraph {
      * If a node with the same address already exists, updates it instead of creating a duplicate.
      * Synchronized for thread-safe parallel processing.
      */
-    public synchronized void upsertNode(KnowledgeNode node) {
+    public void upsertNode(KnowledgeNode node) {
+        synchronized (batchLock) {
+            checkPersistenceFailure();
+            upsertNodeLocked(node);
+        }
+    }
+
+
+    private void upsertNodeLocked(KnowledgeNode node) {
         // Check if a node with this address already exists (for FUNCTION, BLOCK types)
         if (node.getAddress() != null && node.getAddress() != 0) {
             KnowledgeNode existing = getNodeByAddress(node.getAddress());
@@ -609,44 +648,161 @@ public class BinaryKnowledgeGraph {
      * @return The canonical node (either the input node if added, or existing node if duplicate)
      */
     public KnowledgeNode queueNodeForBatch(KnowledgeNode node) {
-        synchronized (pendingNodes) {
-            // Check if a node with same address already exists in pending
-            if (node.getAddress() != null && node.getAddress() != 0) {
+        synchronized (batchLock) {
+            checkPersistenceFailure();
+            try {
+                return queueNodeForBatchGuardedImpl(node);
+            } catch (RuntimeException e) {
+                throw latchPersistenceFailure(e);
+            }
+        }
+    }
+
+    private KnowledgeNode queueNodeForBatchGuardedImpl(KnowledgeNode node) {
+        synchronized (batchLock) {
+            if (!binaryId.equals(node.getBinaryId())) {
+                throw new IllegalArgumentException("Node belongs to another binary");
+            }
+
+            KnowledgeNode canonical = null;
+
+            synchronized (pendingNodes) {
                 for (KnowledgeNode existing : pendingNodes) {
-                    if (existing.getAddress() != null &&
-                        existing.getAddress().equals(node.getAddress())) {
-                        // If existing node has no rawContent but new node does, merge the content
-                        if ((existing.getRawContent() == null || existing.getRawContent().isEmpty()) &&
-                            node.getRawContent() != null && !node.getRawContent().isEmpty()) {
-                            existing.setRawContent(node.getRawContent());
-                            Msg.debug(this, "Merged rawContent into existing node: " + existing.getName());
-                        }
-                        return existing; // Return existing node
+                    if (sameBatchIdentity(existing, node)) {
+                        canonical = existing;
+                        break;
                     }
                 }
-            } else if (node.getName() != null) {
-                // External function - check by name
-                for (KnowledgeNode existing : pendingNodes) {
-                    if (node.getName().equals(existing.getName()) &&
-                        (existing.getAddress() == null || existing.getAddress() == 0)) {
-                        // Merge rawContent if needed
-                        if ((existing.getRawContent() == null || existing.getRawContent().isEmpty()) &&
-                            node.getRawContent() != null && !node.getRawContent().isEmpty()) {
-                            existing.setRawContent(node.getRawContent());
-                        }
-                        return existing; // Return existing node
-                    }
+
+                if (canonical != null) {
+                    mergeMissingStructuralFields(canonical, node);
+                    return canonical;
                 }
             }
 
-            // No duplicate found, add the node
+            canonical = findPersistedBatchIdentity(node);
+
+            if (canonical != null) {
+                mergeMissingStructuralFields(canonical, node);
+                node = canonical;
+            }
+
             pendingNodes.add(node);
+
+            if (pendingNodes.size() >= BATCH_SIZE) {
+                flushNodeBatch();
+            }
+
+            return node;
+        }
+    }
+
+    private void validatePersistedNodeIdentity(KnowledgeNode node) throws SQLException {
+        String sql = "SELECT binary_id, type, address, name FROM graph_nodes WHERE id = ?";
+        try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+            stmt.setString(1, node.getId());
+            try (ResultSet rs = stmt.executeQuery()) {
+                if (!rs.next()) return;
+                long value = rs.getLong("address");
+                Long address = rs.wasNull() ? null : value;
+                if (!Objects.equals(node.getBinaryId(), rs.getString("binary_id")) ||
+                        !node.getType().name().equals(rs.getString("type")) ||
+                        !Objects.equals(node.getAddress(), address) ||
+                        (address == null && !Objects.equals(node.getName(), rs.getString("name")))) {
+                    throw new IllegalStateException("Conflicting persisted node ID: " + node.getId());
+                }
+            }
+        }
+    }
+
+    private boolean sameBatchIdentity(KnowledgeNode a, KnowledgeNode b) {
+        if (!Objects.equals(a.getBinaryId(), b.getBinaryId())) {
+            return false;
         }
 
-        if (pendingNodes.size() >= BATCH_SIZE) {
-            flushNodeBatch();
+        if (a.getAddress() != null || b.getAddress() != null) {
+            return a.getAddress() != null &&
+                    a.getAddress().equals(b.getAddress());
         }
-        return node;
+
+        return a.getType() == b.getType() &&
+                Objects.equals(a.getName(), b.getName());
+    }
+
+    private KnowledgeNode findPersistedBatchIdentity(KnowledgeNode node) {
+        boolean addressed = node.getAddress() != null;
+
+        String sql = addressed
+                ? "SELECT * FROM graph_nodes WHERE binary_id = ? AND address = ?"
+                : "SELECT * FROM graph_nodes WHERE binary_id = ? AND address IS NULL AND type = ? AND name IS ? ORDER BY id LIMIT 1";
+
+        try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+            stmt.setString(1, binaryId);
+
+            if (addressed) {
+                stmt.setLong(2, node.getAddress());
+            } else {
+                stmt.setString(2, node.getType().name());
+                stmt.setString(3, node.getName());
+            }
+
+            try (ResultSet rs = stmt.executeQuery()) {
+                if (rs.next()) {
+                    KnowledgeNode existing = resultSetToNode(rs);
+
+                    if (existing.getType() != node.getType()) {
+                        throw new IllegalStateException(
+                                "Conflicting node types at address " + node.getAddress());
+                    }
+
+                    return existing;
+                }
+            }
+        } catch (SQLException e) {
+            Msg.error(this, "Canonical node lookup failed", e);
+            throw new IllegalStateException("Canonical node lookup failed", e);
+        }
+
+        return null;
+    }
+
+    private void mergeMissingStructuralFields(
+            KnowledgeNode target, KnowledgeNode source) {
+        if (target.getType() != source.getType()) {
+            throw new IllegalStateException("Cannot merge different node types");
+        }
+
+        if (target.isUserEdited() || target == source) {
+            return;
+        }
+
+        String decompiled = target.getDecompiledCode();
+
+        if (isMissingStructuralField(decompiled)) {
+            decompiled = source.getDecompiledCode();
+        }
+
+        if (isMissingStructuralField(target.getSignature()) &&
+                !isMissingStructuralField(source.getSignature())) {
+            target.setSignature(source.getSignature());
+        }
+
+        if (isMissingStructuralField(target.getDisassembly()) &&
+                !isMissingStructuralField(source.getDisassembly())) {
+            target.setDisassembly(source.getDisassembly());
+        }
+
+        if (isMissingStructuralField(target.getRawContent()) &&
+                !isMissingStructuralField(source.getRawContent())) {
+            target.setRawContent(source.getRawContent());
+        }
+
+        // Preserve the intended decompiled field despite setRawContent's side effect.
+        target.setDecompiledCode(decompiled);
+    }
+
+    private boolean isMissingStructuralField(String value) {
+        return value == null || value.isEmpty();
     }
 
     /**
@@ -661,9 +817,22 @@ public class BinaryKnowledgeGraph {
      * Queue an edge with weight and metadata for batch insertion.
      */
     public void queueEdgeForBatch(String sourceId, String targetId, EdgeType type, double weight, String metadata) {
-        pendingEdges.add(new PendingEdge(sourceId, targetId, type, weight, metadata));
-        if (pendingEdges.size() >= BATCH_SIZE) {
-            flushEdgeBatch();
+        synchronized (batchLock) {
+            checkPersistenceFailure();
+            try {
+                queueEdgeForBatchGuardedImpl(sourceId, targetId, type, weight, metadata);
+            } catch (RuntimeException e) {
+                throw latchPersistenceFailure(e);
+            }
+        }
+    }
+
+    private void queueEdgeForBatchGuardedImpl(String sourceId, String targetId, EdgeType type, double weight, String metadata) {
+        synchronized (batchLock) {
+            pendingEdges.add(new PendingEdge(sourceId, targetId, type, weight, metadata));
+            if (pendingEdges.size() >= BATCH_SIZE) {
+                flushEdgeBatch();
+            }
         }
     }
 
@@ -671,8 +840,20 @@ public class BinaryKnowledgeGraph {
      * Flush all pending nodes to the database.
      */
     public void flushNodeBatch() {
-        List<KnowledgeNode> toInsert;
         synchronized (batchLock) {
+            checkPersistenceFailure();
+            try {
+                flushNodeBatchLocked();
+            } catch (RuntimeException e) {
+                throw latchPersistenceFailure(e);
+            }
+        }
+    }
+
+
+    private void flushNodeBatchLocked() {
+        List<KnowledgeNode> toInsert;
+        synchronized (pendingNodes) {
             if (pendingNodes.isEmpty()) {
                 return;
             }
@@ -680,48 +861,51 @@ public class BinaryKnowledgeGraph {
             pendingNodes.clear();
         }
 
-        // Deduplicate within the batch to avoid constraint violations
-        // - By address for regular functions (preserves original node ID)
-        // - By name for external functions (address=0 or null)
-        Map<Long, KnowledgeNode> addressToNode = new LinkedHashMap<>();
-        Map<String, KnowledgeNode> nameToNode = new LinkedHashMap<>();
-        List<KnowledgeNode> deduped = new ArrayList<>();
-        for (KnowledgeNode node : toInsert) {
-            if (node.getAddress() != null && node.getAddress() != 0) {
-                // Regular function with address - dedupe by address
-                if (!addressToNode.containsKey(node.getAddress())) {
-                    addressToNode.put(node.getAddress(), node);
-                    deduped.add(node);
+        // Canonical identities are established by queueNodeForBatch().
+        // Never silently discard nodes or their associated edge identities.
+        List<KnowledgeNode> deduped = toInsert;
+        for (int i = 0; i < deduped.size(); i++) {
+            for (int j = i + 1; j < deduped.size(); j++) {
+                if (sameBatchIdentity(deduped.get(i), deduped.get(j)) || Objects.equals(deduped.get(i).getId(), deduped.get(j).getId())) {
+                    synchronized (pendingNodes) {
+                        pendingNodes.addAll(0, toInsert);
+                    }
+                    throw new IllegalStateException("Duplicate canonical identity in node batch");
                 }
-            } else if (node.getName() != null) {
-                // External function (no address) - dedupe by name
-                if (!nameToNode.containsKey(node.getName())) {
-                    nameToNode.put(node.getName(), node);
-                    deduped.add(node);
-                }
-            } else {
-                // No address and no name - just add it
-                deduped.add(node);
             }
         }
 
-        // Use INSERT OR IGNORE to keep existing nodes intact.
-        // This preserves node IDs that edges may reference.
-        // Duplicates are already filtered by getPendingNodeByAddress() check.
-        String sql = "INSERT OR IGNORE INTO graph_nodes "
+        // Insert new nodes and fill missing structural fields on existing nodes.
+        // Preserve existing node IDs, semantic data, and user-edited content.
+        // Canonical identities are resolved when nodes are queued.
+        String sql = "INSERT INTO graph_nodes "
                 + "(id, type, address, binary_id, name, signature, decompiled_code, disassembly, raw_content, llm_summary, confidence, "
                 + "embedding, security_flags, network_apis, file_io_apis, ip_addresses, urls, "
                 + "file_paths, domains, registry_keys, category, risk_level, activity_profile, analysis_depth, "
                 + "created_at, updated_at, is_stale, user_edited) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                + " ON CONFLICT(id) DO UPDATE SET "
+                + "signature = COALESCE(NULLIF(graph_nodes.signature, ''), NULLIF(excluded.signature, '')), "
+                + "decompiled_code = COALESCE(NULLIF(graph_nodes.decompiled_code, ''), NULLIF(excluded.decompiled_code, '')), "
+                + "disassembly = COALESCE(NULLIF(graph_nodes.disassembly, ''), NULLIF(excluded.disassembly, '')), "
+                + "raw_content = COALESCE(NULLIF(graph_nodes.raw_content, ''), NULLIF(excluded.raw_content, '')) "
+                + "WHERE graph_nodes.binary_id = excluded.binary_id AND graph_nodes.type = excluded.type AND graph_nodes.user_edited = 0";
 
         synchronized (batchLock) {
+            boolean committed = false;
+            boolean transactionStarted = false;
+            boolean rollbackSucceeded = false;
+            RuntimeException failure = null;
             try {
-                boolean originalAutoCommit = connection.getAutoCommit();
+                if (!connection.getAutoCommit()) {
+                    throw new IllegalStateException("Unexpected active transaction during node flush");
+                }
                 connection.setAutoCommit(false);
+                transactionStarted = true;
 
                 try (PreparedStatement stmt = connection.prepareStatement(sql)) {
                     for (KnowledgeNode node : deduped) {
+                        validatePersistedNodeIdentity(node);
                         stmt.setString(1, node.getId());
                         stmt.setString(2, node.getType().name());
                         if (node.getAddress() != null) {
@@ -755,24 +939,52 @@ public class BinaryKnowledgeGraph {
                         stmt.setInt(27, node.isStale() ? 1 : 0);
                         stmt.setInt(28, node.isUserEdited() ? 1 : 0);
                         stmt.addBatch();
+                    }
+                    stmt.executeBatch();
+                }
+                connection.commit();
+                committed = true;
 
-                        // Add to in-memory graph
-                        if (!memoryGraph.containsVertex(node.getId())) {
-                            memoryGraph.addVertex(node.getId());
-                            nodeCount++;
+                // Update the in-memory graph only after SQLite has committed.
+                for (KnowledgeNode node : deduped) {
+                    nodeCache.remove(node.getId());
+                    nodesByTypeCache.remove(node.getType());
+                    if (!memoryGraph.containsVertex(node.getId())) {
+                        memoryGraph.addVertex(node.getId());
+                        nodeCount++;
+                    }
+                }
+            } catch (SQLException | RuntimeException e) {
+                if (!committed) {
+                    if (transactionStarted) {
+                        try {
+                            connection.rollback();
+                            rollbackSucceeded = true;
+                        } catch (SQLException rollbackError) {
+                            e.addSuppressed(rollbackError);
                         }
                     }
-
-                    stmt.executeBatch();
-                    connection.commit();
-                } catch (SQLException e) {
-                    connection.rollback();
-                    Msg.error(this, "Failed to batch insert nodes: " + e.getMessage(), e);
-                } finally {
-                    connection.setAutoCommit(originalAutoCommit);
+                    // Preserve this batch without replacing nodes queued concurrently.
+                    // Do not automatically retry a permanent constraint violation.
+                    synchronized (pendingNodes) {
+                        pendingNodes.addAll(0, toInsert);
+                    }
                 }
-            } catch (SQLException e) {
-                Msg.error(this, "Failed to manage transaction for batch insert: " + e.getMessage(), e);
+                Msg.error(this, "Node batch persistence failed: " + e.toString(), e);
+                failure = new IllegalStateException("Failed to flush node batch; indexing stopped", e);
+                throw failure;
+            } finally {
+                if (transactionStarted && (committed || rollbackSucceeded)) {
+                    try {
+                        connection.setAutoCommit(true);
+                    } catch (SQLException e) {
+                        if (failure != null) {
+                            failure.addSuppressed(e);
+                        } else {
+                            throw new IllegalStateException("Failed to restore database auto-commit after node batch", e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -781,99 +993,141 @@ public class BinaryKnowledgeGraph {
      * Flush all pending edges to the database.
      */
     public void flushEdgeBatch() {
-        List<PendingEdge> toInsert;
+        synchronized (batchLock) {
+            checkPersistenceFailure();
+            try {
+                flushEdgeBatchGuardedImpl();
+            } catch (RuntimeException e) {
+                throw latchPersistenceFailure(e);
+            }
+        }
+    }
+
+    private void flushEdgeBatchGuardedImpl() {
         synchronized (batchLock) {
             if (pendingEdges.isEmpty()) {
                 return;
             }
-            toInsert = new ArrayList<>(pendingEdges);
-            pendingEdges.clear();
-        }
 
-        // First, filter out edges that already exist
-        Set<String> existingEdgeKeys = new HashSet<>();
-        String checkSql = "SELECT source_id, target_id, type FROM graph_edges WHERE source_id IN (" +
-                String.join(",", Collections.nCopies(toInsert.size(), "?")) + ")";
+            flushNodeBatch();
 
-        try (PreparedStatement checkStmt = connection.prepareStatement(checkSql)) {
-            Set<String> sourceIds = new HashSet<>();
-            for (PendingEdge edge : toInsert) {
-                sourceIds.add(edge.sourceId);
-            }
-            int idx = 1;
-            for (String sourceId : sourceIds) {
-                checkStmt.setString(idx++, sourceId);
-            }
-            // Pad remaining parameters if sourceIds < toInsert.size()
-            for (int i = idx; i <= toInsert.size(); i++) {
-                checkStmt.setString(i, "");
-            }
+            List<PendingEdge> toInsert = new ArrayList<>(pendingEdges);
+            List<PendingEdge> newEdges = new ArrayList<>();
+            Set<List<String>> seen = new HashSet<>();
+            boolean transactionStarted = false;
+            boolean committed = false;
+            boolean rollbackSucceeded = false;
+            RuntimeException failure = null;
 
-            ResultSet rs = checkStmt.executeQuery();
-            while (rs.next()) {
-                String key = rs.getString("source_id") + "|" + rs.getString("target_id") + "|" + rs.getString("type");
-                existingEdgeKeys.add(key);
-            }
-        } catch (SQLException e) {
-            Msg.debug(this, "Failed to check existing edges: " + e.getMessage());
-        }
-
-        // Filter out existing edges
-        List<PendingEdge> newEdges = new ArrayList<>();
-        for (PendingEdge edge : toInsert) {
-            String key = edge.sourceId + "|" + edge.targetId + "|" + edge.type.name();
-            if (!existingEdgeKeys.contains(key)) {
-                newEdges.add(edge);
-            }
-        }
-
-        if (newEdges.isEmpty()) {
-            return;
-        }
-
-        String sql = "INSERT INTO graph_edges (id, source_id, target_id, type, weight, metadata, created_at) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?)";
-
-        synchronized (batchLock) {
             try {
-                boolean originalAutoCommit = connection.getAutoCommit();
-                connection.setAutoCommit(false);
+                if (!connection.getAutoCommit()) {
+                    throw new IllegalStateException("Unexpected active transaction during edge flush");
+                }
 
-                try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+                String endpointSql = "SELECT 1 FROM graph_nodes WHERE id = ? AND binary_id = ?";
+                String checkSql = "SELECT 1 FROM graph_edges WHERE source_id = ? AND target_id = ? AND type = ? LIMIT 1";
+                String insertSql = "INSERT INTO graph_edges (id, source_id, target_id, type, weight, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)";
+
+                connection.setAutoCommit(false);
+                transactionStarted = true;
+
+                try (PreparedStatement endpointStmt = connection.prepareStatement(endpointSql);
+                     PreparedStatement checkStmt = connection.prepareStatement(checkSql);
+                     PreparedStatement insertStmt = connection.prepareStatement(insertSql)) {
+
+                    Set<String> validatedEndpoints = new HashSet<>();
                     long now = Instant.now().toEpochMilli();
 
-                    for (PendingEdge edge : newEdges) {
-                        stmt.setString(1, UUID.randomUUID().toString());
-                        stmt.setString(2, edge.sourceId);
-                        stmt.setString(3, edge.targetId);
-                        stmt.setString(4, edge.type.name());
-                        stmt.setDouble(5, edge.weight);
-                        stmt.setString(6, edge.metadata);
-                        stmt.setLong(7, now);
-                        stmt.addBatch();
+                    for (PendingEdge edge : toInsert) {
+                        for (String endpoint : Arrays.asList(edge.sourceId, edge.targetId)) {
+                            if (validatedEndpoints.add(endpoint)) {
+                                endpointStmt.setString(1, endpoint);
+                                endpointStmt.setString(2, binaryId);
+                                try (ResultSet rs = endpointStmt.executeQuery()) {
+                                    if (!rs.next()) {
+                                        throw new IllegalStateException("Missing or foreign edge endpoint: " + endpoint);
+                                    }
+                                }
+                            }
+                        }
 
-                        // Add to in-memory graph
-                        if (!memoryGraph.containsVertex(edge.sourceId)) {
-                            memoryGraph.addVertex(edge.sourceId);
+                        List<String> key = Arrays.asList(edge.sourceId, edge.targetId, edge.type.name());
+                        if (!seen.add(key)) {
+                            continue;
                         }
-                        if (!memoryGraph.containsVertex(edge.targetId)) {
-                            memoryGraph.addVertex(edge.targetId);
+
+                        checkStmt.setString(1, edge.sourceId);
+                        checkStmt.setString(2, edge.targetId);
+                        checkStmt.setString(3, edge.type.name());
+                        try (ResultSet rs = checkStmt.executeQuery()) {
+                            if (rs.next()) {
+                                continue;
+                            }
                         }
-                        LabeledEdge memEdge = new LabeledEdge(edge.type);
-                        memoryGraph.addEdge(edge.sourceId, edge.targetId, memEdge);
-                        edgeCount++;
+
+                        insertStmt.setString(1, UUID.randomUUID().toString());
+                        insertStmt.setString(2, edge.sourceId);
+                        insertStmt.setString(3, edge.targetId);
+                        insertStmt.setString(4, edge.type.name());
+                        insertStmt.setDouble(5, edge.weight);
+                        insertStmt.setString(6, edge.metadata);
+                        insertStmt.setLong(7, now);
+                        insertStmt.addBatch();
+                        newEdges.add(edge);
                     }
 
-                    stmt.executeBatch();
-                    connection.commit();
-                } catch (SQLException e) {
-                    connection.rollback();
-                    Msg.error(this, "Failed to batch insert edges: " + e.getMessage(), e);
-                } finally {
-                    connection.setAutoCommit(originalAutoCommit);
+                    if (!newEdges.isEmpty()) {
+                        int[] results = insertStmt.executeBatch();
+                        if (results.length != newEdges.size()) {
+                            throw new SQLException("Unexpected edge batch result count");
+                        }
+                        for (int result : results) {
+                            if (result != 1 && result != Statement.SUCCESS_NO_INFO) {
+                                throw new SQLException("Unexpected edge insert result: " + result);
+                            }
+                        }
+                    }
                 }
-            } catch (SQLException e) {
-                Msg.error(this, "Failed to manage transaction for edge batch insert: " + e.getMessage(), e);
+
+                connection.commit();
+                committed = true;
+                pendingEdges.clear();
+
+                for (PendingEdge edge : newEdges) {
+                    if (!memoryGraph.containsVertex(edge.sourceId)) {
+                        memoryGraph.addVertex(edge.sourceId);
+                    }
+                    if (!memoryGraph.containsVertex(edge.targetId)) {
+                        memoryGraph.addVertex(edge.targetId);
+                    }
+                    memoryGraph.addEdge(edge.sourceId, edge.targetId, new LabeledEdge(edge.type));
+                    edgeCount++;
+                }
+            } catch (SQLException | RuntimeException e) {
+                if (transactionStarted && !committed) {
+                    try {
+                        connection.rollback();
+                        rollbackSucceeded = true;
+                    } catch (SQLException rollbackError) {
+                        e.addSuppressed(rollbackError);
+                    }
+                }
+                Msg.error(this, "Edge batch persistence failed: " + e.toString(), e);
+                failure = new IllegalStateException("Failed to flush edge batch; indexing stopped", e);
+                throw failure;
+            } finally {
+                if (transactionStarted && (committed || rollbackSucceeded)) {
+                    try {
+                        connection.setAutoCommit(true);
+                    } catch (SQLException e) {
+                        Msg.error(this, "Failed to restore edge transaction state", e);
+                        if (failure != null) {
+                            failure.addSuppressed(e);
+                        } else {
+                            throw new IllegalStateException("Failed to restore edge transaction state", e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -929,104 +1183,27 @@ public class BinaryKnowledgeGraph {
         }
     }
 
-    /**
-     * Resolve pending edge node IDs to their actual database IDs.
-     * This fixes UUID mismatches that occur when upsertNode() changes a node's ID
-     * to match an existing node with the same address.
-     *
-     * Called automatically before flushEdgeBatch() to ensure edges reference valid node IDs.
-     */
-    private void resolvePendingEdgeIds() {
-        if (pendingEdges.isEmpty()) {
-            return;
-        }
-
-        // Build lookup of address -> actual node ID from database
-        Map<Long, String> addressToId = new HashMap<>();
-        String sql = "SELECT id, address FROM graph_nodes WHERE binary_id = ? AND address IS NOT NULL AND address != 0";
-        try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-            stmt.setString(1, binaryId);
-            ResultSet rs = stmt.executeQuery();
-            while (rs.next()) {
-                long addr = rs.getLong("address");
-                addressToId.put(addr, rs.getString("id"));
-            }
-        } catch (SQLException e) {
-            Msg.error(this, "Failed to build address lookup for edge resolution: " + e.getMessage(), e);
-            return;
-        }
-
-        // Build UUID -> address lookup from pending nodes
-        // This allows us to find the address for a pending node's UUID
-        Map<String, Long> pendingUuidToAddress = new HashMap<>();
-        synchronized (pendingNodes) {
-            for (KnowledgeNode node : pendingNodes) {
-                if (node.getAddress() != null && node.getAddress() != 0) {
-                    pendingUuidToAddress.put(node.getId(), node.getAddress());
-                    // Also update addressToId with pending nodes (they may not be in DB yet)
-                    addressToId.put(node.getAddress(), node.getId());
-                }
-            }
-        }
-
-        // Resolve each pending edge's source and target IDs
-        List<PendingEdge> resolvedEdges = new ArrayList<>();
-        int resolvedCount = 0;
-
-        synchronized (pendingEdges) {
-            for (PendingEdge edge : pendingEdges) {
-                String resolvedSource = edge.sourceId;
-                String resolvedTarget = edge.targetId;
-                boolean changed = false;
-
-                // Try to resolve source ID via address lookup
-                Long sourceAddr = pendingUuidToAddress.get(edge.sourceId);
-                if (sourceAddr != null && addressToId.containsKey(sourceAddr)) {
-                    String actualId = addressToId.get(sourceAddr);
-                    if (!actualId.equals(edge.sourceId)) {
-                        resolvedSource = actualId;
-                        changed = true;
-                    }
-                }
-
-                // Try to resolve target ID via address lookup
-                Long targetAddr = pendingUuidToAddress.get(edge.targetId);
-                if (targetAddr != null && addressToId.containsKey(targetAddr)) {
-                    String actualId = addressToId.get(targetAddr);
-                    if (!actualId.equals(edge.targetId)) {
-                        resolvedTarget = actualId;
-                        changed = true;
-                    }
-                }
-
-                if (changed) {
-                    resolvedCount++;
-                }
-                resolvedEdges.add(new PendingEdge(resolvedSource, resolvedTarget, edge.type, edge.weight, edge.metadata));
-            }
-
-            pendingEdges.clear();
-            pendingEdges.addAll(resolvedEdges);
-        }
-
-        if (resolvedCount > 0) {
-            Msg.info(this, String.format("Resolved %d edge IDs to match actual node IDs", resolvedCount));
-        }
-    }
 
     /**
      * Flush all pending batches (nodes, edges, and community members).
      * Call this at the end of batch operations to ensure all data is written.
      */
     public void flushAllBatches() {
+        synchronized (batchLock) {
+            checkPersistenceFailure();
+            try {
+                flushAllBatchesGuardedImpl();
+            } catch (RuntimeException e) {
+                throw latchPersistenceFailure(e);
+            }
+        }
+    }
+
+    private void flushAllBatchesGuardedImpl() {
         // CRITICAL: Flush nodes FIRST so they exist in DB
         flushNodeBatch();
 
-        // CRITICAL: Resolve edge IDs BEFORE flushing edges
-        // This fixes UUID mismatches from parallel extraction
-        resolvePendingEdgeIds();
-
-        // Now flush edges with correct IDs
+        // Flush edges using canonical node IDs
         flushEdgeBatch();
         flushCommunityMemberBatch();
     }
@@ -1557,9 +1734,101 @@ public class BinaryKnowledgeGraph {
     // Community Operations
     // ========================================
 
-    /**
-     * Insert or update a community record.
-     */
+    /** Replace automatically detected communities and their memberships atomically. */
+    public void replaceDetectedCommunities(Map<ghidrassist.graphrag.community.Community, List<String>> communities) {
+        synchronized (batchLock) {
+            checkPersistenceFailure();
+            try {
+                replaceDetectedCommunitiesLocked(communities);
+            } catch (RuntimeException e) {
+                throw latchPersistenceFailure(e);
+            }
+        }
+    }
+
+    private void replaceDetectedCommunitiesLocked(Map<ghidrassist.graphrag.community.Community, List<String>> communities) {
+        boolean started = false;
+        boolean committed = false;
+        boolean rolledBack = false;
+        RuntimeException failure = null;
+        try {
+            if (!pendingCommunityMembers.isEmpty()) {
+                throw new IllegalStateException("Pending legacy community memberships exist");
+            }
+            if (!connection.getAutoCommit()) {
+                throw new IllegalStateException("Unexpected active transaction during community replacement");
+            }
+            connection.setAutoCommit(false);
+            started = true;
+            String deleteMembers = "DELETE FROM community_members WHERE community_id IN (SELECT id FROM graph_communities WHERE binary_id = ?)";
+            String deleteCommunities = "DELETE FROM graph_communities WHERE binary_id = ?";
+            String insertCommunity = "INSERT INTO graph_communities (id, level, binary_id, parent_community_id, name, summary, member_count, is_stale, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+            String insertMember = "INSERT INTO community_members (community_id, node_id, membership_score) SELECT ?, id, 1.0 FROM graph_nodes WHERE id = ? AND binary_id = ? AND type = 'FUNCTION'";
+            try (PreparedStatement dm = connection.prepareStatement(deleteMembers);
+                 PreparedStatement dc = connection.prepareStatement(deleteCommunities);
+                 PreparedStatement ic = connection.prepareStatement(insertCommunity);
+                 PreparedStatement im = connection.prepareStatement(insertMember)) {
+                dm.setString(1, binaryId);
+                dm.executeUpdate();
+                dc.setString(1, binaryId);
+                dc.executeUpdate();
+                Set<String> seenMembers = new HashSet<>();
+                for (Map.Entry<ghidrassist.graphrag.community.Community, List<String>> entry : communities.entrySet()) {
+                    ghidrassist.graphrag.community.Community community = entry.getKey();
+                    List<String> members = entry.getValue();
+                    if (!binaryId.equals(community.getBinaryId()) || community.getLevel() != 0 ||
+                        community.getParentCommunityId() != null || members.isEmpty() || community.getMemberCount() != members.size()) {
+                        throw new IllegalStateException("Invalid detected community: " + community.getId());
+                    }
+                    ic.setString(1, community.getId());
+                    ic.setInt(2, community.getLevel());
+                    ic.setString(3, community.getBinaryId());
+                    ic.setString(4, community.getParentCommunityId());
+                    ic.setString(5, community.getName());
+                    ic.setString(6, community.getSummary());
+                    ic.setInt(7, community.getMemberCount());
+                    ic.setInt(8, community.isStale() ? 1 : 0);
+                    ic.setLong(9, community.getCreatedAt());
+                    ic.setLong(10, community.getUpdatedAt());
+                    if (ic.executeUpdate() != 1) throw new SQLException("Community insert failed");
+                    for (String nodeId : members) {
+                        if (!seenMembers.add(nodeId)) throw new IllegalStateException("Duplicate detected member: " + nodeId);
+                        im.setString(1, community.getId());
+                        im.setString(2, nodeId);
+                        im.setString(3, binaryId);
+                        if (im.executeUpdate() != 1) throw new IllegalStateException("Missing, foreign or non-function community member: " + nodeId);
+                    }
+                }
+            }
+            connection.commit();
+            committed = true;
+        } catch (SQLException | RuntimeException e) {
+            failure = new IllegalStateException("Failed to replace detected communities", e);
+            if (started && !committed) {
+                try {
+                    connection.rollback();
+                    rolledBack = true;
+                } catch (SQLException rollbackError) {
+                    failure.addSuppressed(rollbackError);
+                }
+            }
+        } finally {
+            if (started && (committed || rolledBack)) {
+                try {
+                    connection.setAutoCommit(true);
+                } catch (SQLException restoreError) {
+                    if (failure == null) failure = new IllegalStateException("Failed to restore community transaction state", restoreError);
+                    else failure.addSuppressed(restoreError);
+                }
+            }
+        }
+        if (failure != null) {
+            Msg.error(this, "Community replacement failed", failure);
+            throw failure;
+        }
+    }
+
+    /** Insert or update a community record. */
     public void upsertCommunity(ghidrassist.graphrag.community.Community community) {
         String sql = "INSERT OR REPLACE INTO graph_communities " +
                 "(id, level, binary_id, parent_community_id, name, summary, member_count, is_stale, created_at, updated_at) " +
@@ -1666,10 +1935,11 @@ public class BinaryKnowledgeGraph {
      * Get the community a node belongs to.
      */
     public String getNodeCommunity(String nodeId) {
-        String sql = "SELECT community_id FROM community_members WHERE node_id = ? LIMIT 1";
+        String sql = "SELECT cm.community_id FROM community_members cm JOIN graph_communities g ON g.id = cm.community_id JOIN graph_nodes n ON n.id = cm.node_id WHERE cm.node_id = ? AND g.binary_id = n.binary_id AND g.binary_id = ? ORDER BY g.level, g.id LIMIT 1";
 
         try (PreparedStatement stmt = connection.prepareStatement(sql)) {
             stmt.setString(1, nodeId);
+            stmt.setString(2, binaryId);
             ResultSet rs = stmt.executeQuery();
 
             if (rs.next()) {
