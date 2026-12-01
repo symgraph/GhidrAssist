@@ -31,7 +31,7 @@ public class ReActPrompts {
 
             For understanding function behavior, PREFER these LLM-free semantic query tools:
             - `ga_get_semantic_analysis(address)` - Returns pre-computed summary, security flags, and relationships
-            - `ga_get_similar_functions(address)` - Find structurally similar functions
+            - `ga_get_similar_functions(address)` - Find semantically similar functions using stored embeddings, with structural fallback
             - `ga_get_call_context(address)` - Get callers/callees with their summaries
             - `ga_get_security_analysis(address)` - Get vulnerability flags and taint paths
             - `ga_search_semantic(query)` - Search functions by semantic keywords

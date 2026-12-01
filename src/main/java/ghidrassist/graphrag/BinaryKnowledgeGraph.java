@@ -1319,6 +1319,82 @@ public class BinaryKnowledgeGraph {
     // ========================================
 
     /**
+     * Exact cosine ranking of persisted, non-stale functions in this binary.
+     * Empty Optional means the source has no usable embedding; an empty list
+     * means a valid source had no eligible candidates. No provider calls or writes.
+     */
+    public Optional<List<ghidrassist.graphrag.query.SimilarFunction>> findEmbeddingSimilarFunctions(long address, int limit) {
+        if (limit <= 0) return Optional.of(List.of());
+        synchronized (batchLock) {
+            String sourceSql = "SELECT embedding FROM graph_nodes WHERE binary_id = ? AND type = 'FUNCTION' AND address = ? AND is_stale = 0";
+            String candidateSql = "SELECT address, name, llm_summary, embedding FROM graph_nodes WHERE binary_id = ? AND type = 'FUNCTION' AND address IS NOT NULL AND address <> ? AND is_stale = 0 AND embedding IS NOT NULL";
+            try {
+                float[] source;
+                try (PreparedStatement stmt = connection.prepareStatement(sourceSql)) {
+                    stmt.setString(1, binaryId);
+                    stmt.setLong(2, address);
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        if (!rs.next()) return Optional.empty();
+                        source = decodeSearchEmbedding(rs.getBytes(1));
+                    }
+                }
+                double sourceNorm = embeddingNorm(source);
+                if (!(sourceNorm > 0)) return Optional.empty();
+                record Match(long address, String name, String summary, double score) {}
+                List<Match> matches = new ArrayList<>();
+                try (PreparedStatement stmt = connection.prepareStatement(candidateSql)) {
+                    stmt.setString(1, binaryId);
+                    stmt.setLong(2, address);
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        while (rs.next()) {
+                            byte[] bytes = rs.getBytes(4);
+                            if (bytes == null || bytes.length != source.length * 4L) continue;
+                            float[] candidate = decodeSearchEmbedding(bytes);
+                            double norm = embeddingNorm(candidate);
+                            if (!(norm > 0)) continue;
+                            double dot = 0;
+                            for (int i = 0; i < source.length; i++) {
+                                dot += (double) source[i] * candidate[i];
+                            }
+                            double score = Math.max(-1.0, Math.min(1.0, dot / (sourceNorm * norm)));
+                            long candidateAddress = rs.getLong(1);
+                            String name = rs.getString(2);
+                            if (name == null) name = String.format("sub_%x", candidateAddress);
+                            matches.add(new Match(candidateAddress, name, rs.getString(3), score));
+                        }
+                    }
+                }
+                matches.sort(Comparator.comparingDouble(Match::score).reversed()
+                        .thenComparing((a, b) -> Long.compareUnsigned(a.address(), b.address())));
+                List<ghidrassist.graphrag.query.SimilarFunction> results = new ArrayList<>();
+                for (int i = 0; i < Math.min(limit, matches.size()); i++) {
+                    Match m = matches.get(i);
+                    results.add(new ghidrassist.graphrag.query.SimilarFunction(m.name(), m.address(), m.summary(),
+                            (float) m.score(), ghidrassist.graphrag.query.SimilarFunction.SimilarityType.EMBEDDING_SIMILARITY));
+                }
+                return Optional.of(results);
+            } catch (SQLException e) {
+                throw new IllegalStateException("Failed to retrieve function embeddings", e);
+            }
+        }
+    }
+
+    private static float[] decodeSearchEmbedding(byte[] bytes) {
+        if (bytes == null || bytes.length == 0 || bytes.length % 4 != 0) return null;
+        return KnowledgeNode.deserializeEmbedding(bytes);
+    }
+
+    private static double embeddingNorm(float[] vector) {
+        if (vector == null || vector.length == 0) return 0;
+        double sum = 0;
+        for (float value : vector) {
+            if (!Float.isFinite(value)) return 0;
+            sum += (double) value * value;
+        }
+        return Math.sqrt(sum);
+    }
+
+    /**
      * Full-text search on node summaries and names.
      */
     public List<KnowledgeNode> ftsSearch(String query, int limit) {

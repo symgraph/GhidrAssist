@@ -22,7 +22,7 @@ import java.util.stream.Collectors;
  *
  * Tools provided:
  * - get_semantic_analysis: Get pre-computed semantic analysis for a function
- * - get_similar_functions: Find similar functions based on graph structure
+ * - get_similar_functions: Find similar functions using stored embeddings, with structural fallback
  * - get_call_context: Get caller/callee context with semantic summaries
  * - get_security_analysis: Get security analysis for function or binary
  * - search_semantic: Search for functions by semantic keywords
