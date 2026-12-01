@@ -77,9 +77,6 @@ public class CommunityDetector {
 
         Msg.info(this, String.format("Detected %d communities", communities.size()));
 
-        // Clear existing communities for this binary
-        graph.clearCommunitiesForBinary();
-
         // Create community records
         int communityCount = createCommunityRecords(communities);
 
@@ -311,28 +308,16 @@ public class CommunityDetector {
             })
             .collect(Collectors.toList());
 
-        // Phase 2: Batch insert all records (sequential but using batch operations)
-        int count = 0;
+        // Publish the entire detected partition in one database transaction.
+        // Memberships belong in community_members, not graph_edges.
+        Map<Community, List<String>> partition = new LinkedHashMap<>();
         for (CommunityData data : communityDataList) {
-            if (monitor != null && monitor.isCancelled()) {
-                break;
-            }
-
-            // Store community
-            graph.upsertCommunity(data.community);
-
-            // Add members and edges using batch operations
-            for (String nodeId : data.memberIds) {
-                graph.queueCommunityMemberForBatch(data.community.getId(), nodeId, 1.0);
-                graph.queueEdgeForBatch(nodeId, data.community.getId(), EdgeType.BELONGS_TO_COMMUNITY);
-            }
-
-            count++;
+            if (monitor != null && monitor.isCancelled()) return 0;
+            partition.put(data.community, data.memberIds);
         }
-
-        // Flush remaining batches
-        graph.flushAllBatches();
-
+        if (monitor != null && monitor.isCancelled()) return 0;
+        graph.replaceDetectedCommunities(partition);
+        int count = partition.size();
         Msg.info(this, String.format("Created %d community records", count));
         return count;
     }

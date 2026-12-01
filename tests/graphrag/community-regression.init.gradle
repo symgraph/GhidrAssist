@@ -1,0 +1,15 @@
+gradle.projectsEvaluated {
+    def p = gradle.rootProject
+    p.tasks.register('compileGraphRAGCommunityRegression', org.gradle.api.tasks.compile.JavaCompile) {
+        source = p.files('tests/graphrag/GraphRAGCommunityRegression.java')
+        classpath = p.sourceSets.main.compileClasspath + p.sourceSets.main.runtimeClasspath + p.sourceSets.main.output
+        destinationDirectory.set(p.layout.buildDirectory.dir('integration-test/community-classes'))
+        options.encoding = 'UTF-8'
+        dependsOn p.tasks.named('classes')
+    }
+    p.tasks.register('runGraphRAGCommunityRegression', org.gradle.api.tasks.JavaExec) {
+        dependsOn p.tasks.named('compileGraphRAGCommunityRegression')
+        classpath = p.files(p.layout.buildDirectory.dir('integration-test/community-classes')) + p.sourceSets.main.runtimeClasspath + p.sourceSets.main.compileClasspath + p.sourceSets.main.output
+        mainClass.set('GraphRAGCommunityRegression')
+    }
+}
