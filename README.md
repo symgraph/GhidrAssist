@@ -134,6 +134,7 @@ GhidrAssist works with any OpenAI v1-compatible API. Setup details are provider-
 - [OpenAI API](https://help.openai.com/en/articles/4936850-where-do-i-find-my-openai-api-key)
 - [Anthropic Claude](https://docs.anthropic.com/en/docs/initial-setup)
 - Azure OpenAI
+- [Morse](https://trymorse.ai/inference) - Private, uncensored open-weight models; use type `OpenAI Platform API` with URL `https://inference.trymorse.ai/v1`
 
 **LiteLLM Proxy (Multi-Provider Gateway):**
 - [LiteLLM](https://docs.litellm.ai/) - Unified API for 100+ LLM providers
