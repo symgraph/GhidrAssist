@@ -2,6 +2,7 @@ package ghidrassist.graphrag;
 
 import ghidra.util.Msg;
 import ghidrassist.AnalysisDB;
+import ghidrassist.graphrag.query.SimilarFunction;
 import ghidrassist.graphrag.nodes.EdgeType;
 import ghidrassist.graphrag.nodes.KnowledgeNode;
 import ghidrassist.graphrag.nodes.NodeType;
@@ -1500,11 +1501,11 @@ public class BinaryKnowledgeGraph {
      * Empty Optional means the source has no usable embedding; an empty list
      * means a valid source had no eligible candidates. No provider calls or writes.
      */
-    public Optional<List<ghidrassist.graphrag.query.SimilarFunction>> findEmbeddingSimilarFunctions(long address, int limit) {
+    public Optional<List<SimilarFunction>> findEmbeddingSimilarFunctions(long address, int limit) {
         if (limit <= 0) return Optional.of(List.of());
         synchronized (batchLock) {
             String sourceSql = "SELECT embedding FROM graph_nodes WHERE binary_id = ? AND type = 'FUNCTION' AND address = ? AND is_stale = 0";
-            String candidateSql = "SELECT address, name, llm_summary, embedding FROM graph_nodes WHERE binary_id = ? AND type = 'FUNCTION' AND address IS NOT NULL AND address <> ? AND is_stale = 0 AND embedding IS NOT NULL";
+            String candidateSql = "SELECT address, name, llm_summary, embedding FROM graph_nodes WHERE binary_id = ? AND type = 'FUNCTION' AND address IS NOT NULL AND address <> ? AND is_stale = 0 AND length(embedding) = ?";
             try {
                 float[] source;
                 try (PreparedStatement stmt = connection.prepareStatement(sourceSql)) {
@@ -1518,10 +1519,14 @@ public class BinaryKnowledgeGraph {
                 double sourceNorm = embeddingNorm(source);
                 if (!(sourceNorm > 0)) return Optional.empty();
                 record Match(long address, String name, String summary, double score) {}
-                List<Match> matches = new ArrayList<>();
+                Comparator<Match> ranking = Comparator.comparingDouble(Match::score).reversed()
+                        .thenComparing((a, b) -> Long.compareUnsigned(a.address(), b.address()));
+                // Keep the worst retained match at the head. Never preallocate from a tool argument.
+                PriorityQueue<Match> best = new PriorityQueue<>(ranking.reversed());
                 try (PreparedStatement stmt = connection.prepareStatement(candidateSql)) {
                     stmt.setString(1, binaryId);
                     stmt.setLong(2, address);
+                    stmt.setLong(3, source.length * 4L);
                     try (ResultSet rs = stmt.executeQuery()) {
                         while (rs.next()) {
                             byte[] bytes = rs.getBytes(4);
@@ -1537,17 +1542,17 @@ public class BinaryKnowledgeGraph {
                             long candidateAddress = rs.getLong(1);
                             String name = rs.getString(2);
                             if (name == null) name = String.format("sub_%x", candidateAddress);
-                            matches.add(new Match(candidateAddress, name, rs.getString(3), score));
+                            best.add(new Match(candidateAddress, name, rs.getString(3), score));
+                            if (best.size() > limit) best.remove();
                         }
                     }
                 }
-                matches.sort(Comparator.comparingDouble(Match::score).reversed()
-                        .thenComparing((a, b) -> Long.compareUnsigned(a.address(), b.address())));
-                List<ghidrassist.graphrag.query.SimilarFunction> results = new ArrayList<>();
-                for (int i = 0; i < Math.min(limit, matches.size()); i++) {
-                    Match m = matches.get(i);
-                    results.add(new ghidrassist.graphrag.query.SimilarFunction(m.name(), m.address(), m.summary(),
-                            (float) m.score(), ghidrassist.graphrag.query.SimilarFunction.SimilarityType.EMBEDDING_SIMILARITY));
+                List<Match> matches = new ArrayList<>(best);
+                matches.sort(ranking);
+                List<SimilarFunction> results = new ArrayList<>();
+                for (Match m : matches) {
+                    results.add(new SimilarFunction(m.name(), m.address(), m.summary(),
+                            (float) m.score(), SimilarFunction.SimilarityType.EMBEDDING_SIMILARITY));
                 }
                 return Optional.of(results);
             } catch (SQLException e) {

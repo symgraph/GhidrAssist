@@ -112,6 +112,8 @@ public class GraphRAGEmbeddingRegression {
             check("Synthetic summary n1".equals(hits.get(0).getSummary()), "Summary not preserved");
             System.out.println("PASS: cosine, magnitudes, ties, metadata and candidate exclusions");
 
+            result(engine.getSimilarFunctions(0, 1).get(0), 1, 1);
+            check(engine.getSimilarFunctions(0, Integer.MAX_VALUE).size() == 4, "Large limit");
             hits = engine.getSimilarFunctions(0, 2);
             check(hits.size() == 2, "Positive limit");
             result(hits.get(0), 1, 1);
