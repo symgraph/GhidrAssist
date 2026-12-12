@@ -81,3 +81,5 @@ buildExtension.exclude '**/*.db'
 buildExtension.exclude '**/*.db-journal'
 buildExtension.exclude '**/*.db-wal'
 buildExtension.exclude '**/*.db-shm'
+
+buildExtension.exclude 'tests/**'
