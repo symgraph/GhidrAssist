@@ -24,7 +24,7 @@
 		<link>
 			<name>Ghidra</name>
 			<type>2</type>
-			<location>/home/jtang613/tools/ghidra_12.0_PUBLIC</location>
+			<location>/home/jtang613/tools/ghidra_12.2_PUBLIC</location>
 		</link>
 	</linkedResources>
 	<filteredResources>
