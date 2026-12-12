@@ -99,7 +99,6 @@ public class SwingWorkerTaskMonitor implements TaskMonitor {
     }
 
     @SuppressWarnings("deprecation")
-    @Override
     public void checkCanceled() throws ghidra.util.exception.CancelledException {
         checkCancelled();
     }
@@ -146,7 +145,6 @@ public class SwingWorkerTaskMonitor implements TaskMonitor {
     }
 
     @SuppressWarnings("deprecation")
-    @Override
     public void clearCanceled() {
         clearCancelled();
     }
