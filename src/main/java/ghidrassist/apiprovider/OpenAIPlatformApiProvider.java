@@ -111,17 +111,36 @@ public class OpenAIPlatformApiProvider extends APIProvider implements FunctionCa
             .post(RequestBody.create(gson.toJson(payload), JSON))
             .build();
 
-        try (Response response = executeWithRetry(request, "createChatCompletion")) {
-            String responseBody = response.body().string();
-            try {
-                JsonObject responseObj = gson.fromJson(responseBody, JsonObject.class);
-                return extractContentFromResponse(responseObj);
-            } catch (JsonSyntaxException e) {
-                throw new ResponseException(name, "createChatCompletion", 
-                    ResponseException.ResponseErrorType.MALFORMED_JSON, e);
+        // Bound response-level retries independently of existing HTTP retries.
+        for (int attempt = 1; ; attempt++) {
+            try (Response response = executeWithRetry(request, "createChatCompletion")) {
+                ResponseBody body = response.body();
+                if (body == null) {
+                    throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
+                }
+                String responseBody = body.string();
+                try {
+                    JsonObject responseObj = gson.fromJson(responseBody, JsonObject.class);
+                    return extractContentFromResponse(responseObj);
+                } catch (JsonSyntaxException e) {
+                    // Do not attach parser details that may contain response text.
+                    throw responseError(ResponseException.ResponseErrorType.MALFORMED_JSON);
+                }
+            } catch (ResponseException e) {
+                if (!(e instanceof RetryableEmptyContentException) || attempt >= 3) {
+                    throw e;
+                }
+                ghidra.util.Msg.warn(this, "Empty chat content; retrying response (" + attempt + "/2)");
+            } catch (IOException e) {
+                throw handleNetworkError(e, "createChatCompletion");
             }
-        } catch (IOException e) {
-            throw handleNetworkError(e, "createChatCompletion");
+            try {
+                Thread.sleep(1000L * attempt);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new APIProviderException(APIProviderException.ErrorCategory.CANCELLED,
+                    name, "createChatCompletion", "Response retry interrupted");
+            }
         }
     }
 
@@ -890,11 +909,73 @@ public class OpenAIPlatformApiProvider extends APIProvider implements FunctionCa
         return null;
     }
 
-    private String extractContentFromResponse(JsonObject responseObj) {
-        return responseObj.getAsJsonArray("choices")
-            .get(0).getAsJsonObject()
-            .getAsJsonObject("message")
-            .get("content").getAsString();
+    private ResponseException responseError(ResponseException.ResponseErrorType type) {
+        return new ResponseException(name, "createChatCompletion", type);
+    }
+
+    private static final class RetryableEmptyContentException extends ResponseException {
+        RetryableEmptyContentException(String providerName) {
+            super(providerName, "createChatCompletion", ResponseErrorType.EMPTY_RESPONSE);
+        }
+    }
+
+    private JsonElement requiredField(JsonObject obj, String field) throws ResponseException {
+        if (!obj.has(field)) {
+            throw responseError(ResponseException.ResponseErrorType.MISSING_REQUIRED_FIELD);
+        }
+        return obj.get(field);
+    }
+
+    private String extractContentFromResponse(JsonObject responseObj) throws ResponseException {
+        if (responseObj == null || (responseObj.has("error") && !responseObj.get("error").isJsonNull())) {
+            throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
+        }
+        JsonElement choices = requiredField(responseObj, "choices");
+        if (!choices.isJsonArray() || choices.getAsJsonArray().size() == 0 ||
+                !choices.getAsJsonArray().get(0).isJsonObject()) {
+            throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
+        }
+        JsonObject choice = choices.getAsJsonArray().get(0).getAsJsonObject();
+        JsonElement messageField = requiredField(choice, "message");
+        if (!messageField.isJsonObject()) {
+            throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
+        }
+        JsonObject message = messageField.getAsJsonObject();
+        JsonElement refusal = message.get("refusal");
+        if (refusal != null && !refusal.isJsonNull() &&
+                (!refusal.isJsonPrimitive() || !refusal.getAsJsonPrimitive().isString() ||
+                 !refusal.getAsString().isBlank())) {
+            throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
+        }
+        JsonElement tools = message.get("tool_calls");
+        boolean hasTools = tools != null && !tools.isJsonNull() &&
+            (!tools.isJsonArray() || tools.getAsJsonArray().size() > 0);
+        JsonElement function = message.get("function_call");
+        hasTools |= function != null && !function.isJsonNull();
+        JsonElement finish = choice.get("finish_reason");
+        String reason = null;
+        if (finish != null && !finish.isJsonNull()) {
+            if (!finish.isJsonPrimitive() || !finish.getAsJsonPrimitive().isString()) {
+                throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
+            }
+            reason = finish.getAsString();
+        }
+        if ("content_filter".equals(reason) || "refusal".equals(reason) || "error".equals(reason)) {
+            throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
+        }
+        JsonElement content = requiredField(message, "content");
+        if (!content.isJsonNull() && (!content.isJsonPrimitive() || !content.getAsJsonPrimitive().isString())) {
+            throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
+        }
+        String text = content.isJsonNull() ? null : content.getAsString();
+        if (text == null || text.isBlank()) {
+            // Retry only ordinary empty text responses, not explicit terminal outcomes.
+            if (hasTools || (reason != null && !"stop".equals(reason))) {
+                throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
+            }
+            throw new RetryableEmptyContentException(name);
+        }
+        return text;
     }
 
     private String extractDeltaContent(JsonObject chunk) {

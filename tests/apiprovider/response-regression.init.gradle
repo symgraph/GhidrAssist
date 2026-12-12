@@ -1,0 +1,18 @@
+gradle.projectsEvaluated {
+    def p = gradle.rootProject
+    p.tasks.register('compileChatResponseRegression', org.gradle.api.tasks.compile.JavaCompile) {
+        source = p.files('tests/apiprovider/ChatResponseRegression.java')
+        classpath = p.sourceSets.main.compileClasspath + p.sourceSets.main.runtimeClasspath + p.sourceSets.main.output
+        destinationDirectory.set(p.layout.buildDirectory.dir('integration-test/response-classes'))
+        options.encoding = 'UTF-8'
+        options.compilerArgs += ['--add-modules', 'jdk.httpserver']
+        dependsOn p.tasks.named('classes')
+    }
+    p.tasks.register('runChatResponseRegression', org.gradle.api.tasks.JavaExec) {
+        dependsOn p.tasks.named('compileChatResponseRegression')
+        classpath = p.files(p.layout.buildDirectory.dir('integration-test/response-classes')) +
+                    p.sourceSets.main.runtimeClasspath + p.sourceSets.main.compileClasspath + p.sourceSets.main.output
+        mainClass.set('ChatResponseRegression')
+        jvmArgs '--add-modules', 'jdk.httpserver'
+    }
+}
