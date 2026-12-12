@@ -49,8 +49,19 @@ public class GraphRAGStructuralRegression {
             sql(c,"UPDATE graph_nodes SET llm_summary='keep', embedding=X'3F800000', is_stale=0 WHERE address=100");
             g=new BinaryKnowledgeGraph(c,B,null);
             full=node(100);full.setRawContent("recovered");
+            full.addSecurityFlag("NETWORK");
+            full.setNetworkAPIs(List.of("connect"));
             check(placeholder.equals(g.queueNodeForBatch(full).getId()),"Committed placeholder identity");g.flushNodeBatch();
             check(count(c,"SELECT count(*) FROM graph_nodes WHERE address=100 AND raw_content='recovered' AND llm_summary='keep' AND hex(embedding)='3F800000' AND is_stale=0")==1,"Semantic preservation");pass("Committed placeholder recovered without changing semantic data");
+            KnowledgeNode recovered = g.getNodeByAddress(100);
+            check(recovered.getSecurityFlags().contains("NETWORK") &&
+                    recovered.getNetworkAPIs().contains("connect"), "Dropped placeholder features");
+            recovered.addSecurityFlag("CALLS_VULNERABLE_FUNCTION");
+            g.queueNodeForBatch(recovered);
+            g.flushNodeBatch();
+            check(g.getNodeByAddress(100).getSecurityFlags().containsAll(
+                    List.of("NETWORK", "CALLS_VULNERABLE_FUNCTION")), "Lost caller flags");
+            pass("Placeholder features and subsequent flags retained");
             g.queueNodeForBatch(node(101));g.flushNodeBatch();sql(c,"UPDATE graph_nodes SET user_edited=1 WHERE address=101");g=new BinaryKnowledgeGraph(c,B,null);
             full=node(101);full.setRawContent("must not persist");g.queueNodeForBatch(full);g.flushNodeBatch();
             check(count(c,"SELECT count(*) FROM graph_nodes WHERE address=101 AND user_edited=1 AND raw_content IS NULL")==1,"User-edited protection");pass("User-edited placeholder protected");

@@ -699,7 +699,7 @@ public class BinaryKnowledgeGraph {
     }
 
     private void validatePersistedNodeIdentity(KnowledgeNode node) throws SQLException {
-        String sql = "SELECT binary_id, type, address, name FROM graph_nodes WHERE id = ?";
+        String sql = "SELECT binary_id, type, address, name, security_flags FROM graph_nodes WHERE id = ?";
         try (PreparedStatement stmt = connection.prepareStatement(sql)) {
             stmt.setString(1, node.getId());
             try (ResultSet rs = stmt.executeQuery()) {
@@ -712,6 +712,9 @@ public class BinaryKnowledgeGraph {
                         (address == null && !Objects.equals(node.getName(), rs.getString("name")))) {
                     throw new IllegalStateException("Conflicting persisted node ID: " + node.getId());
                 }
+                // Include flags added since queueing, inside the write transaction.
+                List<String> flags = KnowledgeNode.deserializeSecurityFlags(rs.getString("security_flags"));
+                if (flags != null) flags.forEach(node::addSecurityFlag);
             }
         }
     }
@@ -777,6 +780,15 @@ public class BinaryKnowledgeGraph {
             return;
         }
 
+        // A call edge may have queued a placeholder before its function was analyzed.
+        if (!source.getSecurityFlags().isEmpty()) target.setSecurityFlags(union(target.getSecurityFlags(), source.getSecurityFlags()));
+        if (!source.getNetworkAPIs().isEmpty()) target.setNetworkAPIs(union(target.getNetworkAPIs(), source.getNetworkAPIs()));
+        if (!source.getFileIOAPIs().isEmpty()) target.setFileIOAPIs(union(target.getFileIOAPIs(), source.getFileIOAPIs()));
+        if (!source.getIPAddresses().isEmpty()) target.setIPAddresses(union(target.getIPAddresses(), source.getIPAddresses()));
+        if (!source.getURLs().isEmpty()) target.setURLs(union(target.getURLs(), source.getURLs()));
+        if (!source.getFilePaths().isEmpty()) target.setFilePaths(union(target.getFilePaths(), source.getFilePaths()));
+        if (!source.getDomains().isEmpty()) target.setDomains(union(target.getDomains(), source.getDomains()));
+        if (!source.getRegistryKeys().isEmpty()) target.setRegistryKeys(union(target.getRegistryKeys(), source.getRegistryKeys()));
         String decompiled = target.getDecompiledCode();
 
         if (isMissingStructuralField(decompiled)) {
@@ -800,6 +812,12 @@ public class BinaryKnowledgeGraph {
 
         // Preserve the intended decompiled field despite setRawContent's side effect.
         target.setDecompiledCode(decompiled);
+    }
+
+    private static List<String> union(List<String> existing, List<String> additions) {
+        Set<String> merged = new LinkedHashSet<>(existing);
+        merged.addAll(additions);
+        return new ArrayList<>(merged);
     }
 
     private boolean isMissingStructuralField(String value) {
@@ -889,7 +907,15 @@ public class BinaryKnowledgeGraph {
                 + "signature = COALESCE(NULLIF(graph_nodes.signature, ''), NULLIF(excluded.signature, '')), "
                 + "decompiled_code = COALESCE(NULLIF(graph_nodes.decompiled_code, ''), NULLIF(excluded.decompiled_code, '')), "
                 + "disassembly = COALESCE(NULLIF(graph_nodes.disassembly, ''), NULLIF(excluded.disassembly, '')), "
-                + "raw_content = COALESCE(NULLIF(graph_nodes.raw_content, ''), NULLIF(excluded.raw_content, '')) "
+                + "raw_content = COALESCE(NULLIF(graph_nodes.raw_content, ''), NULLIF(excluded.raw_content, '')), "
+                + "security_flags = excluded.security_flags, "
+                + "network_apis = COALESCE(NULLIF(NULLIF(graph_nodes.network_apis, '[]'), ''), excluded.network_apis), "
+                + "file_io_apis = COALESCE(NULLIF(NULLIF(graph_nodes.file_io_apis, '[]'), ''), excluded.file_io_apis), "
+                + "ip_addresses = COALESCE(NULLIF(NULLIF(graph_nodes.ip_addresses, '[]'), ''), excluded.ip_addresses), "
+                + "urls = COALESCE(NULLIF(NULLIF(graph_nodes.urls, '[]'), ''), excluded.urls), "
+                + "file_paths = COALESCE(NULLIF(NULLIF(graph_nodes.file_paths, '[]'), ''), excluded.file_paths), "
+                + "domains = COALESCE(NULLIF(NULLIF(graph_nodes.domains, '[]'), ''), excluded.domains), "
+                + "registry_keys = COALESCE(NULLIF(NULLIF(graph_nodes.registry_keys, '[]'), ''), excluded.registry_keys) "
                 + "WHERE graph_nodes.binary_id = excluded.binary_id AND graph_nodes.type = excluded.type AND graph_nodes.user_edited = 0";
 
         synchronized (batchLock) {
@@ -1841,8 +1867,10 @@ public class BinaryKnowledgeGraph {
             }
             connection.setAutoCommit(false);
             started = true;
-            String deleteMembers = "DELETE FROM community_members WHERE community_id IN (SELECT id FROM graph_communities WHERE binary_id = ?)";
-            String deleteCommunities = "DELETE FROM graph_communities WHERE binary_id = ?";
+            // The detector owns function communities only. Keep higher-level partitions intact.
+            String deleteMembers = "DELETE FROM community_members WHERE community_id IN "
+                    + "(SELECT id FROM graph_communities WHERE binary_id = ? AND level = 0)";
+            String deleteCommunities = "DELETE FROM graph_communities WHERE binary_id = ? AND level = 0";
             String insertCommunity = "INSERT INTO graph_communities (id, level, binary_id, parent_community_id, name, summary, member_count, is_stale, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
             String insertMember = "INSERT INTO community_members (community_id, node_id, membership_score) SELECT ?, id, 1.0 FROM graph_nodes WHERE id = ? AND binary_id = ? AND type = 'FUNCTION'";
             try (PreparedStatement dm = connection.prepareStatement(deleteMembers);
@@ -1937,10 +1965,11 @@ public class BinaryKnowledgeGraph {
      * Get a community by ID.
      */
     public ghidrassist.graphrag.community.Community getCommunity(String communityId) {
-        String sql = "SELECT * FROM graph_communities WHERE id = ?";
+        String sql = "SELECT * FROM graph_communities WHERE id = ? AND binary_id = ?";
 
         try (PreparedStatement stmt = connection.prepareStatement(sql)) {
             stmt.setString(1, communityId);
+            stmt.setString(2, binaryId);
             ResultSet rs = stmt.executeQuery();
 
             if (rs.next()) {
@@ -1996,11 +2025,13 @@ public class BinaryKnowledgeGraph {
         List<KnowledgeNode> members = new ArrayList<>();
         String sql = "SELECT n.* FROM graph_nodes n " +
                 "JOIN community_members cm ON n.id = cm.node_id " +
-                "WHERE cm.community_id = ? " +
+                "JOIN graph_communities g ON g.id = cm.community_id AND g.binary_id = n.binary_id " +
+                "WHERE cm.community_id = ? AND g.binary_id = ? " +
                 "ORDER BY n.name";
 
         try (PreparedStatement stmt = connection.prepareStatement(sql)) {
             stmt.setString(1, communityId);
+            stmt.setString(2, binaryId);
             ResultSet rs = stmt.executeQuery();
 
             while (rs.next()) {

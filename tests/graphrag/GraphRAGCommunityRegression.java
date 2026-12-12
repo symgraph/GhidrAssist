@@ -48,6 +48,16 @@ public class GraphRAGCommunityRegression {
                 check(nodes.equals(rows(c,"SELECT * FROM graph_nodes ORDER BY id")),"Nodes changed");check(edges.equals(rows(c,"SELECT * FROM graph_edges ORDER BY id")),"Edges changed");
             }
             System.out.println("PASS: Actual detector and repeated replacement, full membership coverage, unchanged graph and foreign partition; FK="+fk);
+            check(g.getCommunity(otherId) == null && g.getCommunityMembers(otherId).isEmpty(),
+                    "Foreign community visible by ID");
+            Community higher = new Community(B, 1);
+            higher.setName("higher level");
+            higher.setMemberCount(1);
+            g.upsertCommunity(higher);
+            g.addCommunityMember(higher.getId(), ids.get(0), 1.0);
+            new CommunityDetector(g, null).detectCommunities();
+            check(g.getCommunityMembers(higher.getId()).size() == 1, "Higher level deleted");
+            System.out.println("PASS: Binary-scoped lookups and higher-level preservation");
             List<String> before=partition(c);
             for(List<String> invalid:List.of(List.of("missing"),List.of(foreign),List.of(ids.get(0),ids.get(0)))){
                 BinaryKnowledgeGraph fresh=new BinaryKnowledgeGraph(c,B,null);var e=rejected(()->fresh.replaceDetectedCommunities(group(B,invalid)));check(rejected(fresh::checkPersistenceFailure)==e,"Failure latch identity");check(c.getAutoCommit(),"Auto-commit not restored");check(before.equals(partition(c)),"Previous partition changed");
