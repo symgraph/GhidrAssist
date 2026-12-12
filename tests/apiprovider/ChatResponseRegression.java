@@ -133,6 +133,9 @@ public class ChatResponseRegression {
         failure("Persistent blank",ResponseErrorType.EMPTY_RESPONSE,3,BLANK);
         failure("Missing content",ResponseErrorType.MISSING_REQUIRED_FIELD,1,"{\"choices\":[{\"message\":{}}]}");
         failure("Malformed JSON",ResponseErrorType.MALFORMED_JSON,1,"{");
+        failure("Unquoted fields",ResponseErrorType.MALFORMED_JSON,1,"{choices:[{message:{content:'secret'}}]}");
+        failure("Trailing data",ResponseErrorType.MALFORMED_JSON,1,VALID+" trailing");
+        failure("Array root",ResponseErrorType.UNEXPECTED_FORMAT,1,"[]");
         failure("Empty choices",ResponseErrorType.UNEXPECTED_FORMAT,1,"{\"choices\":[]}");
         failure("Numeric content",ResponseErrorType.UNEXPECTED_FORMAT,1,"{\"choices\":[{\"message\":{\"content\":42}}]}");
         failure("Refusal",ResponseErrorType.UNEXPECTED_FORMAT,1,"{\"choices\":[{\"message\":{\"content\":null,\"refusal\":\"declined\"}}]}");

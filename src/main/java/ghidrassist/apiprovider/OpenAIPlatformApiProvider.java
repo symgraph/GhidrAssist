@@ -119,10 +119,17 @@ public class OpenAIPlatformApiProvider extends APIProvider implements FunctionCa
                     throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
                 }
                 String responseBody = body.string();
-                try {
-                    JsonObject responseObj = gson.fromJson(responseBody, JsonObject.class);
-                    return extractContentFromResponse(responseObj);
-                } catch (JsonSyntaxException e) {
+                // Gson.fromJson enables lenient parsing on older Ghidra releases.
+                try (JsonReader reader = new JsonReader(new StringReader(responseBody))) {
+                    JsonElement root = gson.getAdapter(JsonElement.class).read(reader);
+                    if (reader.peek() != com.google.gson.stream.JsonToken.END_DOCUMENT) {
+                        throw responseError(ResponseException.ResponseErrorType.MALFORMED_JSON);
+                    }
+                    if (!root.isJsonObject()) {
+                        throw responseError(ResponseException.ResponseErrorType.UNEXPECTED_FORMAT);
+                    }
+                    return extractContentFromResponse(root.getAsJsonObject());
+                } catch (IOException | JsonSyntaxException e) {
                     // Do not attach parser details that may contain response text.
                     throw responseError(ResponseException.ResponseErrorType.MALFORMED_JSON);
                 }
