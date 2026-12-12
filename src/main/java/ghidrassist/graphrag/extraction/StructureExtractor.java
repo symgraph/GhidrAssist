@@ -232,6 +232,9 @@ public class StructureExtractor {
 
             return node;
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.error(this, "Failed to extract function " + function.getName() + ": " + e.getMessage());
             return null;
         }
@@ -271,6 +274,9 @@ public class StructureExtractor {
                 extractFunctionVulnerableCalls(function, node);
             }
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.debug(this, "Failed to update edges for " + function.getName() + ": " + e.getMessage());
         }
     }
@@ -321,6 +327,9 @@ public class StructureExtractor {
                 return code;
             }
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.error(this, "Decompilation failed for " + function.getName() + ": " + e.getMessage());
         }
 
@@ -332,9 +341,8 @@ public class StructureExtractor {
     // ========================================
 
     private void extractFunctions() {
+        graph.checkPersistenceFailure();
         FunctionManager funcManager = program.getFunctionManager();
-
-        // Collect all functions to process (excluding thunks and externals)
         List<Function> functionsToProcess = new ArrayList<>();
         FunctionIterator functions = funcManager.getFunctions(true);
         while (functions.hasNext()) {
@@ -343,109 +351,107 @@ public class StructureExtractor {
                 functionsToProcess.add(func);
             }
         }
-
         int actualTotal = functionsToProcess.size();
         Msg.info(this, String.format("Starting parallel extraction of %d functions using %d threads",
                 actualTotal, DEFAULT_THREAD_COUNT));
-
-        // Initialize progress monitor with correct total
         monitor.initialize(actualTotal);
-
-        // Create thread pool
         extractorPool = Executors.newFixedThreadPool(DEFAULT_THREAD_COUNT, r -> {
             Thread t = new Thread(r, "StructureExtractor-Worker");
             t.setDaemon(true);
             return t;
         });
-
         AtomicInteger processed = new AtomicInteger(0);
         List<Future<?>> futures = new ArrayList<>();
-
+        boolean completed = false;
+        boolean interrupted = false;
         try {
-            // Submit all functions to the thread pool
             for (Function func : functionsToProcess) {
+                graph.checkPersistenceFailure();
                 if (monitor.isCancelled()) {
                     break;
                 }
-
                 futures.add(extractorPool.submit(() -> {
-                    if (monitor.isCancelled()) {
+                    graph.checkPersistenceFailure();
+                    if (monitor.isCancelled() || Thread.currentThread().isInterrupted()) {
                         return;
                     }
-
                     try {
-                        // Get thread-local decompiler for this worker
                         DecompInterface threadDecompiler = getThreadDecompiler();
-
-                        // Extract function with decompilation
                         extractFunctionParallel(func, threadDecompiler);
-
-                        // Update progress
+                        graph.checkPersistenceFailure();
                         int current = processed.incrementAndGet();
                         if (current % 100 == 0) {
                             monitor.setProgress(current);
                             monitor.setMessage(String.format("Extracting functions... %d/%d", current, actualTotal));
                         }
                     } catch (Exception e) {
+                        if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                            throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+                        }
+                        graph.checkPersistenceFailure();
                         Msg.debug(StructureExtractor.this, "Error extracting " + func.getName() + ": " + e.getMessage());
                     }
                 }));
             }
-
-            // Wait for all tasks to complete (with cancellation support)
-            boolean wasCancelled = false;
             outerLoop:
             for (Future<?> future : futures) {
-                // Wait for this future with periodic cancellation checks
-                while (!future.isDone()) {
+                while (true) {
+                    graph.checkPersistenceFailure();
                     if (monitor.isCancelled()) {
-                        wasCancelled = true;
                         break outerLoop;
                     }
                     try {
-                        // Use timeout to allow periodic cancellation checks
                         future.get(100, TimeUnit.MILLISECONDS);
+                        break;
                     } catch (TimeoutException e) {
-                        // Continue polling - will check cancellation on next iteration
-                        continue;
+                        // Poll cancellation and the graph failure latch again.
                     } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        wasCancelled = true;
-                        break outerLoop;
+                        interrupted = true;
+                        throw new IllegalStateException("Structure extraction interrupted", e);
                     } catch (ExecutionException e) {
-                        Msg.debug(this, "Task failed: " + e.getCause().getMessage());
-                        break; // Move to next future
+                        graph.checkPersistenceFailure();
+                        Throwable cause = e.getCause();
+                        if (cause instanceof RuntimeException) {
+                            throw (RuntimeException) cause;
+                        }
+                        if (cause instanceof Error) {
+                            throw (Error) cause;
+                        }
+                        throw new IllegalStateException("Structure worker failed", cause);
                     }
                 }
             }
-
-            // If cancelled, cancel all pending futures
-            if (wasCancelled) {
-                Msg.info(this, "Cancellation requested - stopping extraction...");
+            graph.checkPersistenceFailure();
+            completed = !monitor.isCancelled();
+        } finally {
+            if (!completed) {
                 for (Future<?> future : futures) {
                     future.cancel(true);
                 }
-            }
-        } finally {
-            // Shutdown thread pool - use shutdownNow if cancelled
-            if (monitor.isCancelled()) {
                 extractorPool.shutdownNow();
             } else {
                 extractorPool.shutdown();
             }
-            try {
-                if (!extractorPool.awaitTermination(5, TimeUnit.SECONDS)) {
+            // Do not dispose thread-local decompilers while workers are still using them.
+            while (!extractorPool.isTerminated()) {
+                try {
+                    extractorPool.awaitTermination(1, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;
                     extractorPool.shutdownNow();
                 }
-            } catch (InterruptedException e) {
-                extractorPool.shutdownNow();
+            }
+            if (interrupted) {
                 Thread.currentThread().interrupt();
             }
         }
-
-        // Flush any remaining batched items to database
+        graph.checkPersistenceFailure();
+        if (interrupted) {
+            throw new IllegalStateException("Structure extraction interrupted");
+        }
+        // Preserve the existing partial-flush behaviour for ordinary user cancellation.
+        // Fatal persistence failures never reach this point.
         graph.flushAllBatches();
-
         Msg.info(this, String.format("Parallel extraction complete: %d functions processed", processed.get()));
     }
 
@@ -503,6 +509,9 @@ public class StructureExtractor {
                 functionsExtracted.incrementAndGet();
             }
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.debug(this, "Failed to extract function " + function.getName() + ": " + e.getMessage());
         }
     }
@@ -552,6 +561,9 @@ public class StructureExtractor {
                 }
 
             } catch (Exception e) {
+                if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                    throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+                }
                 Msg.warn(this, "Decompilation attempt " + attempt + " threw exception for " +
                     function.getName() + ": " + e.getMessage());
             }
@@ -593,6 +605,9 @@ public class StructureExtractor {
             try {
                 disassembly = getDisassembly(function);
             } catch (Exception e) {
+                if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                    throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+                }
                 Msg.error(this, "Disassembly failed for " + function.getName() +
                     ": " + e.getMessage());
             }
@@ -627,6 +642,9 @@ public class StructureExtractor {
 
             return node;
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.warn(this, "Failed to create node for " + function.getName() + ": " + e.getMessage());
             return null;
         }
@@ -754,6 +772,9 @@ public class StructureExtractor {
 
             return node;
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.warn(this, "Failed to create node for " + function.getName() + ": " + e.getMessage());
             return null;
         }
@@ -787,6 +808,9 @@ public class StructureExtractor {
                         function.getName(), features.toString()));
             }
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.debug(this, "Failed to extract security features for " + function.getName() + ": " + e.getMessage());
         }
     }
@@ -919,6 +943,9 @@ public class StructureExtractor {
                 Function target = resolveFunctionByAddress(funcMgr, matcher.group());
                 queueInferredCall(caller, callerNodeId, target, inferredTargets, "address_reference");
             } catch (Exception e) {
+                if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                    throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+                }
                 Msg.debug(this, "Failed to infer call from address token: " + e.getMessage());
             }
         }
@@ -1021,6 +1048,9 @@ public class StructureExtractor {
             Function target = funcMgr.getFunctionAt(address);
             return target != null ? target : funcMgr.getFunctionContaining(address);
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             return null;
         }
     }
@@ -1231,22 +1261,9 @@ public class StructureExtractor {
      * External functions use null address to avoid unique index conflicts in the database.
      */
     private void createExternalCallEdge(String callerNodeId, String externalName) {
-        KnowledgeNode extNode = graph.getNodeByName(externalName);
-        boolean created = false;
-        if (extNode == null) {
-            // Use createExternalFunction which sets address=null (not 0)
-            // This avoids unique index conflicts since all externals would have address=0
-            extNode = KnowledgeNode.createExternalFunction(binaryId, externalName);
-            extNode.setRawContent("// External function: " + externalName);
-            // Use returned canonical node to ensure correct ID for edge
-            extNode = graph.queueNodeForBatch(extNode);
-            created = true;
-        }
-        // Debug: Log first few external node creations
-        if (created && externalName.contains("WSA")) {
-            Msg.info(this, String.format("  EXTERNAL NODE CREATED: %s (id=%s, addr=%s)",
-                externalName, extNode.getId(), extNode.getAddress()));
-        }
+        KnowledgeNode extNode = KnowledgeNode.createExternalFunction(binaryId, externalName);
+        extNode.setRawContent("// External function: " + externalName);
+        extNode = graph.queueNodeForBatch(extNode);
         graph.queueEdgeForBatch(callerNodeId, extNode.getId(), EdgeType.CALLS);
     }
 
@@ -1418,6 +1435,9 @@ public class StructureExtractor {
 
             Msg.info(this, String.format("Extracted %d reference edges", refEdgesCreated.get()));
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.error(this, "Failed to extract references: " + e.getMessage(), e);
         }
     }
@@ -1484,6 +1504,9 @@ public class StructureExtractor {
 
             Msg.info(this, String.format("Extracted %d vulnerable call edges", vulnEdgesCreated.get()));
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.error(this, "Failed to extract vulnerable calls: " + e.getMessage(), e);
         }
     }
@@ -1541,6 +1564,9 @@ public class StructureExtractor {
                 }
             }
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.debug(this, "Failed to extract references for " + function.getName() + ": " + e.getMessage());
         }
     }
@@ -1605,6 +1631,9 @@ public class StructureExtractor {
                 }
             }
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.debug(this, "Failed to extract vulnerable calls for " + function.getName() + ": " + e.getMessage());
         }
     }
@@ -1633,7 +1662,7 @@ public class StructureExtractor {
 
         binaryNode.setRawContent(desc.toString());
         binaryNode.markStale(); // Needs LLM summary
-        graph.queueNodeForBatch(binaryNode);
+        binaryNode = graph.queueNodeForBatch(binaryNode);
 
         // Create CONTAINS edges from binary to all functions
         for (KnowledgeNode funcNode : graph.getNodesByType(NodeType.FUNCTION)) {
@@ -1690,6 +1719,9 @@ public class StructureExtractor {
             int communityCount = detector.detectCommunities();
             Msg.info(this, String.format("Detected %d communities", communityCount));
         } catch (Exception e) {
+            if (e instanceof BinaryKnowledgeGraph.GraphPersistenceException) {
+                throw (BinaryKnowledgeGraph.GraphPersistenceException) e;
+            }
             Msg.error(this, "Failed to detect communities: " + e.getMessage(), e);
         }
     }
