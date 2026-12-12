@@ -106,8 +106,8 @@ public class SemanticQueryTools {
         // 2. ga.get_similar_functions
         tools.add(createTool(
                 TOOL_PREFIX + "get_similar_functions",
-                "Find functions similar to the specified function based on graph structure " +
-                "(shared callers, shared callees, community membership, keyword matching). NO LLM call.",
+                "Find functions similar to the specified function using stored embedding cosine similarity, with graph-structure fallback " +
+                "(shared callers, shared callees, keyword matching). NO LLM call.",
                 createSchema(
                         Map.of(
                                 "address", Map.of("type", "string", "description", "Function address (hex)"),
